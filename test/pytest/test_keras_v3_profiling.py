@@ -13,7 +13,13 @@ except ImportError:
     __keras_profiling_enabled__ = False
 
 if __keras_profiling_enabled__:
-    from hls4ml.model.profiling import activations_keras, compare, get_ymodel_keras, numerical
+    from hls4ml.model.profiling import (
+        activations_keras,
+        compare,
+        get_ymodel_keras,
+        keras_process_layer_map,
+        numerical,
+    )
 
 
 def count_bars_in_figure(fig):
@@ -253,3 +259,73 @@ def test_keras_v3_numerical_profiling_batch_norm():
     assert wp is not None
     # Dense has 1 bar, BatchNorm has 1 bar, second Dense has 1 bar = 3 bars
     assert count_bars_in_figure(wp) == 3
+
+
+def _profiling_layers():
+    layers = keras.layers
+    return {
+        'SimpleRNN': ((5, 3), lambda: layers.SimpleRNN(4, name='layer'), 1),
+        'LSTM': ((5, 3), lambda: layers.LSTM(4, name='layer'), 1),
+        'GRU': ((5, 3), lambda: layers.GRU(4, name='layer'), 1),
+        'Bidirectional': ((5, 3), lambda: layers.Bidirectional(layers.LSTM(4), name='layer'), 1),
+        'SeparableConv1D': ((8, 2), lambda: layers.SeparableConv1D(3, 3, name='layer'), 0),
+        'SeparableConv2D': ((8, 8, 2), lambda: layers.SeparableConv2D(3, 3, name='layer'), 0),
+        'BatchNormalization_no_scale': ((8,), lambda: layers.BatchNormalization(scale=False, name='layer'), 1),
+        'BatchNormalization_no_center': ((8,), lambda: layers.BatchNormalization(center=False, name='layer'), 1),
+    }
+
+
+@pytest.mark.skipif(not __keras_profiling_enabled__, reason='Keras 3.0 or higher is required')
+@pytest.mark.parametrize(
+    'layer_type',
+    [
+        'SimpleRNN',
+        'LSTM',
+        'GRU',
+        'Bidirectional',
+        'SeparableConv1D',
+        'SeparableConv2D',
+        'BatchNormalization_no_scale',
+        'BatchNormalization_no_center',
+    ],
+)
+def test_keras_v3_profiling_layer_types(test_case_id, layer_type):
+    """Profile and compare a layer of each type, followed by a Dense layer."""
+    import hls4ml
+
+    shape, make_layer, n_compared = _profiling_layers()[layer_type]
+    inputs = keras.Input(shape)
+    model = keras.Model(inputs, keras.layers.Dense(2, name='dense')(make_layer()(inputs)))
+    X = np.random.default_rng(0).random((20, *shape)).astype(np.float32)
+
+    config = hls4ml.utils.config_from_keras_model(model, granularity='name', backend='Vitis')
+    for layer in config['LayerName'].keys():
+        config['LayerName'][layer]['Trace'] = True
+    hls_model = hls4ml.converters.convert_from_keras_model(
+        model, hls_config=config, output_dir=str(Path(__file__).parent / test_case_id), backend='Vitis'
+    )
+
+    weights, _, activations, _ = numerical(model, X=X)
+    assert weights is not None and activations is not None
+    assert all(plot is not None for plot in numerical(model, hls_model=hls_model, X=X))
+
+    # Layers that are split or renamed in the conversion have no Keras output to compare with
+    for plot_type in ('dist_diff', 'norm_diff'):
+        figure = compare(model, hls_model, X, plot_type=plot_type)
+        labels = [label.get_text() for label in figure.axes[0].get_xticklabels()]
+        assert labels == ['layer', 'dense'][1 - n_compared :]
+
+
+@pytest.mark.skipif(not __keras_profiling_enabled__, reason='Keras 3.0 or higher is required')
+@pytest.mark.parametrize('scale, center', [(True, True), (False, True), (True, False)])
+def test_keras_v3_batch_norm_weights(scale, center):
+    """The profiled weights reproduce the output of the layer."""
+    layer = keras.layers.BatchNormalization(
+        scale=scale, center=center, moving_mean_initializer='random_normal', moving_variance_initializer='random_uniform'
+    )
+    layer.build((None, 6))
+    x = np.random.default_rng(0).random((4, 6)).astype(np.float32)
+
+    (weight, bias), _ = keras_process_layer_map['BatchNormalization'](layer)
+
+    np.testing.assert_allclose(x * weight + bias, keras.ops.convert_to_numpy(layer(x, training=False)), rtol=1e-3)

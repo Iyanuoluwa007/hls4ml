@@ -10,7 +10,7 @@ import pandas
 import seaborn as sb
 
 from hls4ml.model.graph import ModelGraph
-from hls4ml.model.layers import GRU, LSTM, SeparableConv1D, SeparableConv2D
+from hls4ml.model.layers import GRU, LSTM, Bidirectional, SeparableConv1D, SeparableConv2D, SimpleRNN
 from hls4ml.model.types import UnspecifiedPrecisionType
 from hls4ml.utils.transpose_utils import to_native_layout
 
@@ -202,8 +202,10 @@ def types_hlsmodel(model):
     data['high'].append(I - 1 if S else I)
 
     for layer in model.get_layers():
-        if isinstance(layer, GRU) or isinstance(layer, LSTM):
+        if isinstance(layer, (SimpleRNN, LSTM, GRU)):
             suffix = ['w', 'rw', 'b', 'rb']
+        elif isinstance(layer, Bidirectional):
+            suffix = [f'{direction}_{name}' for direction in ('fw', 'bw') for name in ('w', 'rw', 'b', 'rb')]
         elif isinstance(layer, SeparableConv1D) or isinstance(layer, SeparableConv2D):
             suffix = ['dw', 'pw', 'db', 'pb']
         else:
@@ -248,8 +250,10 @@ def weights_hlsmodel(model, fmt='longform', plot='boxplot'):
         data = []
 
     for layer in model.get_layers():
-        if isinstance(layer, GRU) or isinstance(layer, LSTM):
+        if isinstance(layer, (SimpleRNN, LSTM, GRU)):
             suffix = ['w', 'rw', 'b', 'rb']
+        elif isinstance(layer, Bidirectional):
+            suffix = [f'{direction}_{name}' for direction in ('fw', 'bw') for name in ('w', 'rw', 'b', 'rb')]
         elif isinstance(layer, SeparableConv1D) or isinstance(layer, SeparableConv2D):
             suffix = ['dw', 'pw', 'db', 'pb']
         else:
@@ -281,14 +285,12 @@ def _keras_batchnorm(layer):
     weights = layer.get_weights()
     epsilon = layer.epsilon
 
-    gamma = weights[0]
-    beta = weights[1]
-    mean = weights[2]
-    var = weights[3]
+    gamma = weights.pop(0) if layer.scale else 1
+    beta = weights.pop(0) if layer.center else 0
+    mean, var = weights
 
     scale = gamma / np.sqrt(var + epsilon)
     bias = beta - gamma * mean / np.sqrt(var + epsilon)
-
     return [scale, bias], ['s', 'b']
 
 
@@ -297,19 +299,21 @@ def _keras_layer(layer):
 
 
 def _keras_layernorm(layer):
-    weights = layer.get_weights()
-
-    gamma = weights[0]
-    beta = weights[1]
-
-    scale = gamma
-    bias = beta
-
-    return [scale, bias], ['s', 'b']
+    return layer.get_weights(), [name for name, used in (('s', layer.scale), ('b', layer.center)) if used]
 
 
-def _keras_lstm(layer):
+def _keras_rnn(layer):
     return layer.get_weights(), ['w', 'u', 'b']
+
+
+def _keras_bidirectional(layer):
+    weights = layer.get_weights()
+    names = ['w', 'u', 'b'][: len(weights) // 2]
+    return weights, [f'{direction}_{name}' for direction in ('fw', 'bw') for name in names]
+
+
+def _keras_separable(layer):
+    return layer.get_weights(), ['dw', 'pw', 'b']
 
 
 keras_process_layer_map = defaultdict(
@@ -318,8 +322,17 @@ keras_process_layer_map = defaultdict(
         'BatchNormalization': _keras_batchnorm,
         'QBatchNormalization': _keras_batchnorm,
         'LayerNormalization': _keras_layernorm,
-        'LSTM': _keras_lstm,
-        'QLSTM': _keras_lstm,
+        'SimpleRNN': _keras_rnn,
+        'QSimpleRNN': _keras_rnn,
+        'LSTM': _keras_rnn,
+        'QLSTM': _keras_rnn,
+        'GRU': _keras_rnn,
+        'QGRU': _keras_rnn,
+        'Bidirectional': _keras_bidirectional,
+        'SeparableConv1D': _keras_separable,
+        'QSeparableConv1D': _keras_separable,
+        'SeparableConv2D': _keras_separable,
+        'QSeparableConv2D': _keras_separable,
     },
 )
 
@@ -629,6 +642,8 @@ def get_ymodel_keras(keras_model, X):
             hasattr(layer, 'activation')
             and layer.activation is not None
             and not isinstance(layer, tuple(__keras_activations))
+            # The activation of a recurrent layer is applied in each time step, so it cannot be separated
+            and not isinstance(layer, keras.layers.RNN)
             and layer.activation.__name__ != 'linear'
         ):
             tmp_activation = layer.activation
@@ -835,6 +850,12 @@ def compare(keras_model, hls_model, X, plot_type='dist_diff'):
                 moved = np.moveaxis(y, 1, -1)
                 if moved.shape[1:] == np.shape(ysim[name])[1:]:
                     ymodel[name] = moved
+
+    # Some layers are split or renamed in the conversion, so there is nothing to compare them with
+    unmatched = [name for name in ysim if name not in ymodel]
+    if unmatched:
+        print(f'No reference outputs for {", ".join(unmatched)}, ignoring.')
+        ysim = {name: y for name, y in ysim.items() if name in ymodel}
 
     print('Plotting difference...')
     f = plt.figure()
