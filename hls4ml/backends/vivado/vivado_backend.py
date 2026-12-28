@@ -419,7 +419,9 @@ class VivadoBackend(FPGABackend):
                 layer.set_attr('strategy', 'resource')
             else:
                 self.set_closest_reuse_factor(layer, n_in, n_out, include_max_rf=False)
-                layer.set_attr('strategy', 'resource_unrolled')
+                # The closest valid reuse factor can be 1, for which no unrolled code is generated
+                unrolled = layer.get_attr('reuse_factor') > 1
+                layer.set_attr('strategy', 'resource_unrolled' if unrolled else 'resource')
         elif layer.model.config.get_strategy(layer).lower() in ('distributed_arithmetic', 'da'):
             layer.set_attr('strategy', 'distributed_arithmetic')
         elif layer.model.config.get_strategy(layer).lower() == 'fused':
@@ -464,7 +466,9 @@ class VivadoBackend(FPGABackend):
                 layer.set_attr('strategy', 'resource')
             else:
                 self.set_closest_reuse_factor(layer, n_in, n_out, include_max_rf=False)
-                layer.set_attr('strategy', 'resource_unrolled')
+                # The closest valid reuse factor can be 1, for which no unrolled code is generated
+                unrolled = layer.get_attr('reuse_factor') > 1
+                layer.set_attr('strategy', 'resource_unrolled' if unrolled else 'resource')
         elif layer.model.config.get_strategy(layer).lower() in ('distributed_arithmetic', 'da'):
             layer.set_attr('strategy', 'distributed_arithmetic')
         else:
@@ -650,7 +654,9 @@ class VivadoBackend(FPGABackend):
                 layer.set_attr('strategy', 'resource')
             else:
                 self.set_closest_reuse_factor(layer, n_in, n_out, include_max_rf=False)
-                layer.set_attr('strategy', 'resource_unrolled')
+                # The closest valid reuse factor can be 1, for which no unrolled code is generated
+                unrolled = layer.get_attr('reuse_factor') > 1
+                layer.set_attr('strategy', 'resource_unrolled' if unrolled else 'resource')
         elif layer.model.config.get_strategy(layer).lower() in ('distributed_arithmetic', 'da'):
             layer.set_attr('strategy', 'distributed_arithmetic')
         else:
@@ -810,16 +816,21 @@ class VivadoBackend(FPGABackend):
             )
             strategy = 'resource'
 
-        if strategy == 'resource':
-            self._set_recurrent_cell_schedule(layer, layer.get_attr('n_in'), layer.get_attr('n_out'))
-            layer.set_attr('recurrent_reuse_factor', layer.get_attr('reuse_factor'))
-            layer.set_attr('strategy', 'resource')
-        elif strategy == 'resource_unrolled':
+        if strategy == 'resource_unrolled':
             n_in, n_out, n_in_recr, n_out_recr = self.get_layer_mult_size(layer)
             self.set_closest_reuse_factor(layer, n_in, n_out, include_max_rf=False)
             self.set_closest_reuse_factor(
                 layer, n_in_recr, n_out_recr, attribute='recurrent_reuse_factor', include_max_rf=False
             )
+            # The closest valid reuse factor can be 1, for which no unrolled code is generated
+            if layer.get_attr('reuse_factor') == 1:
+                strategy = 'resource'
+
+        if strategy == 'resource':
+            self._set_recurrent_cell_schedule(layer, layer.get_attr('n_in'), layer.get_attr('n_out'))
+            layer.set_attr('recurrent_reuse_factor', layer.get_attr('reuse_factor'))
+            layer.set_attr('strategy', 'resource')
+        elif strategy == 'resource_unrolled':
             layer.set_attr('strategy', 'resource_unrolled')
         else:
             layer.set_attr('strategy', 'latency')

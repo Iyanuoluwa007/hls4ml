@@ -81,5 +81,7 @@ class OptimizePointwiseConv(OptimizerPass):
         )
         # Set strategy to ensure lowercase string is passed to the template
         pw_node.set_attr('strategy', node.get_attr('strategy'))
+        # The new node reads the reuse factor from the configuration again, which may not be a valid one
+        pw_node.set_attr('reuse_factor', node.get_attr('reuse_factor'))
         model.replace_node(node, pw_node)
         return True

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from tensorflow.keras.layers import GRU, LSTM, Conv1D, Conv2D, Dense, Flatten, SimpleRNN
+from tensorflow.keras.layers import GRU, LSTM, Conv1D, Conv2D, Dense, Flatten, Input, SimpleRNN
 from tensorflow.keras.models import Sequential
 
 from hls4ml.converters import convert_from_keras_model
@@ -149,3 +149,31 @@ def test_resource_unrolled_rnn(test_case_id, rnn_layer, backend, io_type, static
     keras_prediction = keras_model.predict(X)
     hls_prediction = hls_model.predict(X)
     np.testing.assert_allclose(hls_prediction.flatten(), keras_prediction.flatten(), rtol=0.0, atol=5e-2)
+
+
+@pytest.mark.parametrize('layer_class', [Conv1D, SimpleRNN, LSTM, GRU])
+@pytest.mark.parametrize('backend', ['Vitis', 'Vivado'])
+def test_resource_unrolled_closest_reuse_factor_one(test_case_id, layer_class, backend):
+    """With 3 inputs, the closest valid reuse factor to 2 is 1, for which there is no unrolled code."""
+    input_shape = (8, 3)
+    X = np.random.default_rng(0).integers(-64, 64, (10, *input_shape)) / 64
+
+    layer = Conv1D(4, 3, name='layer') if layer_class is Conv1D else layer_class(4, name='layer')
+    model = Sequential([Input(input_shape), layer])
+    keras_prediction = model.predict(X)
+
+    config = config_from_keras_model(model, granularity='name', default_precision='fixed<32,16>', backend=backend)
+    config['LayerName']['layer']['Strategy'] = 'ResourceUnrolled'
+    config['LayerName']['layer']['ReuseFactor'] = 2
+    output_dir = str(test_root_path / test_case_id)
+    hls_model = convert_from_keras_model(
+        model, hls_config=config, output_dir=output_dir, backend=backend, io_type='io_stream'
+    )
+
+    assert hls_model.graph['layer'].get_attr('reuse_factor') == 1
+    assert hls_model.graph['layer'].get_attr('strategy') == 'resource'
+
+    hls_model.compile()
+
+    hls_prediction = hls_model.predict(X)
+    np.testing.assert_allclose(hls_prediction.flatten(), keras_prediction.flatten(), rtol=0, atol=5e-2)

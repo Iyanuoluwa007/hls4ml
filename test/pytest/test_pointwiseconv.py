@@ -169,3 +169,37 @@ def test_pointwise_config(test_case_id, strategy):
     hls_model = hls4ml.converters.convert_from_keras_model(model, hls_config=config, output_dir=output_dir)
     # Model will fail to compile if strategy was set incorrectly
     hls_model.compile()
+
+
+@pytest.mark.parametrize('backend', ['Vivado', 'Vitis', 'Catapult'])
+@pytest.mark.parametrize('io_type', ['io_parallel', 'io_stream'])
+@pytest.mark.parametrize('layer_type', ['Dense', 'Conv1D', 'Conv2D'])
+@pytest.mark.parametrize('reuse_factor', [3, 5, 24])
+def test_pointwise_invalid_reuse_factor(test_case_id, backend, io_type, layer_type, reuse_factor):
+    """The layer keeps the closest valid reuse factor when it is replaced with a pointwise convolution."""
+    shape = (3, 3, 4) if layer_type == 'Conv2D' else (5, 4)
+    layer = {
+        'Dense': lambda: tf.keras.layers.Dense(6, name='layer'),
+        'Conv1D': lambda: tf.keras.layers.Conv1D(6, 1, name='layer'),
+        'Conv2D': lambda: tf.keras.layers.Conv2D(6, 1, name='layer'),
+    }[layer_type]()
+    model = tf.keras.models.Sequential([tf.keras.layers.Input(shape), layer])
+    X_input = (np.random.default_rng(0).integers(-64, 64, (10, *shape)) / 64).astype(np.float32)
+
+    config = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', backend=backend, default_precision='fixed<32,12>'
+    )
+    config['LayerName']['layer']['Strategy'] = 'Resource'
+    config['LayerName']['layer']['ReuseFactor'] = reuse_factor
+    hls_model = hls4ml.converters.convert_from_keras_model(
+        model, hls_config=config, output_dir=str(test_root_path / test_case_id), backend=backend, io_type=io_type
+    )
+
+    node = hls_model.graph['layer']
+    assert node.class_name.startswith('PointwiseConv')
+    assert node.get_attr('reuse_factor') in hls_model.config.backend.get_valid_reuse_factors(4, 6)
+
+    hls_model.compile()
+    keras_prediction = model.predict(X_input)
+    hls_prediction = hls_model.predict(X_input).reshape(keras_prediction.shape)
+    np.testing.assert_allclose(hls_prediction, keras_prediction, rtol=0, atol=0.001)

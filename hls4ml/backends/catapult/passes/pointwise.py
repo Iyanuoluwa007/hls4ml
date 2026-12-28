@@ -80,6 +80,8 @@ class OptimizePointwiseConv(OptimizerPass):
             pw_node.set_attr('strategy', 'resource')
         else:
             pw_node.set_attr('strategy', 'latency')
+        # The new node reads the reuse factor from the configuration again, which may not be a valid one
+        pw_node.set_attr('reuse_factor', node.get_attr('reuse_factor'))
         model.replace_node(node, pw_node)
 
         return True
