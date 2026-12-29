@@ -1956,3 +1956,98 @@ def test_rnn_negative_cell_state_index_rejected():
     with pytest.raises(NotImplementedError, match='cell state'):
         config = config_from_pytorch_model(model, (None, 5, 4))
         convert_from_pytorch_model(model, hls_config=config, backend='Vivado')
+
+
+class DropoutOnBranch(nn.Module):
+    def __init__(self, activation):
+        super().__init__()
+        self.wide = nn.Linear(4, 8)
+        self.narrow = nn.Linear(4, 3)
+        self.dropout = nn.Dropout()
+        self.activation = activation
+        self.out = nn.Linear(3, 8)
+
+    def forward(self, x):
+        wide = self.wide(x)
+        narrow = self.narrow(x)  # parsed right before the dropout, with a different shape
+        return self.activation(self.dropout(wide)) + self.out(narrow)
+
+
+class DropoutOnInputs(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.dropout = nn.Dropout()
+        self.fc1 = nn.Linear(4, 3)
+        self.fc2 = nn.Linear(6, 3)
+
+    def forward(self, x, y):
+        return self.fc1(self.dropout(x)) + self.fc2(self.dropout(y))
+
+
+class ConstInInputName(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 4)
+
+    def forward(self, jets, constituents):
+        return self.fc(jets) * 2 + constituents
+
+
+class ScalarOperand(nn.Module):
+    def __init__(self, function):
+        super().__init__()
+        self.fc = nn.Linear(4, 4)
+        self.function = function
+
+    def forward(self, x):
+        return self.function(self.fc(x))
+
+
+@pytest.mark.parametrize('io_type', ['io_parallel', 'io_stream'])
+@pytest.mark.parametrize(
+    'model,input_shapes',
+    [
+        (DropoutOnBranch(nn.ReLU()), [(4,)]),
+        (DropoutOnBranch(nn.BatchNorm1d(8)), [(4,)]),
+        (DropoutOnInputs(), [(4,), (6,)]),
+        (ConstInInputName(), [(4,), (4,)]),
+        (ScalarOperand(lambda x: torch.multiply(x, 0.5)), [(4,)]),
+        (ScalarOperand(lambda x: torch.subtract(x, 0.5)), [(4,)]),
+        (ScalarOperand(lambda x: x.multiply(0.5)), [(4,)]),
+        (ScalarOperand(lambda x: torch.sub(x, other=0.5)), [(4,)]),
+        (nn.Sequential(nn.Conv2d(2, 3, 1), nn.Softmax()), [(2, 4, 4)]),
+    ],
+    ids=[
+        'dropout_relu',
+        'dropout_batchnorm',
+        'dropout_inputs',
+        'const_input_name',
+        'multiply',
+        'subtract',
+        'multiply_method',
+        'sub_keyword',
+        'softmax_implicit_dim',
+    ],
+)
+def test_layer_inputs(test_case_id, model, input_shapes, io_type):
+    model.eval()
+    rng = np.random.default_rng(0)
+    X_input = [rng.uniform(-1, 1, size=(10, *shape)).astype(np.float32) for shape in input_shapes]
+    pytorch_prediction = model(*[torch.Tensor(x) for x in X_input]).detach().numpy()
+
+    config = config_from_pytorch_model(
+        model, [(None, *shape) for shape in input_shapes], default_precision='ap_fixed<32,12>', granularity='name'
+    )
+    hls_model = convert_from_pytorch_model(
+        model, hls_config=config, output_dir=str(test_root_path / test_case_id), backend='Vitis', io_type=io_type
+    )
+    hls_model.compile()
+
+    hls_prediction = hls_model.predict(X_input if len(X_input) > 1 else X_input[0]).reshape(pytorch_prediction.shape)
+    np.testing.assert_allclose(hls_prediction, pytorch_prediction, rtol=0, atol=0.01)
+
+
+@pytest.mark.parametrize('layer,shape', [(nn.Softmax(dim=0), (4,)), (nn.Softmax(dim=-3), (5, 4)), (nn.Softmax(), (5, 4))])
+def test_softmax_batch_dimension_rejected(layer, shape):
+    with pytest.raises(NotImplementedError, match='batch dimension'):
+        config_from_pytorch_model(nn.Sequential(layer), (None, *shape))

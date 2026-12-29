@@ -134,8 +134,11 @@ def parse_activation_layer(operation, layer_name, input_names, input_shapes, nod
 
     if layer['class_name'] == 'Softmax':
         if layer.get('axis') is None:
-            layer['axis'] = -1
+            # The implicit dimension of torch.nn.functional.softmax
+            layer['axis'] = 0 if len(input_shapes[0]) == 3 else 1
         ax = layer['axis'] if layer['axis'] >= 0 else len(input_shapes[0]) + layer['axis']
+        if ax == 0:
+            raise NotImplementedError(f'Layer {layer_name}: Softmax over the batch dimension is not supported.')
         layer['n_outer'] = math.prod(input_shapes[0][1:ax])
         layer['n_inner'] = math.prod(input_shapes[0][ax + 1 :])
         if layer['axis'] == len(input_shapes[0]) - 1:

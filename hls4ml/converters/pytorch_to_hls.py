@@ -214,16 +214,21 @@ def parse_pytorch_model(config, verbose=True):
     n_inputs = 0
 
     # check for constant nodes
-    merge_layers = ['add', 'mul', 'sub', 'fmin', 'fmax']
+    merge_layers = ['add', 'mul', 'multiply', 'sub', 'subtract', 'fmin', 'fmax']
+    const_nodes = set()
     i = 0  # count number of consts and use it in the name
     for node in traced_model.nodes:
         if node.name.split('_')[0] in merge_layers:
+            if np.isscalar(node.kwargs.get('other')):
+                node.args = (*node.args, node.kwargs['other'])
+                node.kwargs = {key: value for key, value in node.kwargs.items() if key != 'other'}
             for arg_idx, arg in enumerate(node.args):
                 if np.isscalar(arg):
                     # add an input node with the constant value, in the position the scalar had in the call
                     new_node = traced_model.placeholder(name='const_' + str(i), type_expr=torch.Tensor, default_value=arg)
                     node.prepend(new_node)
                     node.update_arg(arg_idx, new_node)
+                    const_nodes.add(new_node)
                     i += 1
 
     traced_model.lint()
@@ -315,10 +320,12 @@ def parse_pytorch_model(config, verbose=True):
                     continue
 
                 # Assuming only one input
-                parent_input = [str(i) for i in node.args][0]
-                inputs_map[layer_name] = inputs_map.get(parent_input, parent_input)
+                parent = node.args[0]
+                if 'getitem' in parent.name:
+                    parent = resolve_getitem_source(parent.name)
+                inputs_map[layer_name] = inputs_map.get(str(parent), str(parent))
 
-                output_shapes[layer_name] = input_shapes[0]
+                output_shapes[layer_name] = output_shapes[str(parent)]
 
                 continue
 
@@ -410,7 +417,7 @@ def parse_pytorch_model(config, verbose=True):
             input_layer = {}
             input_layer['name'] = node.name
 
-            if 'const' in node.name:
+            if node in const_nodes:
                 pytorch_class = 'Constant'
                 layer, output_shape = layer_handlers[pytorch_class](pytorch_class, node.name, node)
 
